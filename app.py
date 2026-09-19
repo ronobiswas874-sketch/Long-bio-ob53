@@ -3,15 +3,16 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 import requests
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 import my_pb2
 from key_iv import AES_KEY, AES_IV
 import base64
 import json
-import time
+import urllib.parse
 
 app = Flask(__name__)
 session = requests.Session()
+app.json.sort_keys = False
 
 # ===== REGION BASED API =====
 REGION_APIS = {
@@ -23,7 +24,8 @@ REGION_APIS = {
     "OTHER": "https://clientbp.ggpolarbear.com/UpdateSocialBasicInfo"
 }
 
-# ===== OB52 HEADERS =====
+
+# ===== OB55 HEADERS =====
 HEADERS_TEMPLATE = {
     "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 10; SM-G973F Build/QP1A)",
     "Connection": "Keep-Alive",
@@ -32,59 +34,91 @@ HEADERS_TEMPLATE = {
     "Expect": "100-continue",
     "X-Unity-Version": "2019.4.40f1",
     "X-GA": "v1 1",
-    "ReleaseVersion": "OB53",
+    "ReleaseVersion": "OB55",
 }
+
 
 # ===== AES ENCRYPT =====
 def encrypt_message(key, iv, plaintext):
     cipher = AES.new(key, AES.MODE_CBC, iv)
     return cipher.encrypt(pad(plaintext, AES.block_size))
 
-# ===== JWT DECODE (ONLY UID USE) =====
+
+# ===== JWT DECODE =====
 def decode_jwt(token):
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
+
         decoded = base64.urlsafe_b64decode(payload)
         data = json.loads(decoded)
 
         uid = data.get("account_id", "Unknown")
         region = data.get("noti_region", "OTHER")
 
-        return uid, region
+        return str(uid), str(region)
 
     except Exception as e:
         print("JWT decode error:", e)
         return "Unknown", "OTHER"
 
 
-# ===== REAL PLAYER INFO API =====
-def get_player_info(uid):
+# ===== OB55 PLAYER INFO API =====
+def get_player_info(uid, region):
     try:
-        url = f"https://player-info-ob53.vercel.app/player-info?uid={uid}"
-        r = session.get(url, timeout=60)
-        data = r.json()
-
-        # ✅ correct path (your real response)
-        nickname = (
-            data.get("basicInfo", {}).get("nickname")
+        url = (
+            "https://ff-playerinfo-ob55.vercel.app/info"
+            f"?uid={urllib.parse.quote(str(uid))}"
+            f"&region={urllib.parse.quote(str(region).lower())}"
         )
 
-        # safety fallback (optional)
-        if not nickname:
-            nickname = "Unknown"
+        print("Fetching Player Info URL:", url)
 
-        return nickname
+        response = session.get(url, timeout=60)
+
+        print("Player Info Status Code:", response.status_code)
+        print("Player Info Raw Response:", response.text)
+
+        if response.status_code != 200:
+            print("Player Info API returned error:", response.status_code)
+            return {
+                "nickname": "Unknown Player",
+                "release_version": "OB55"
+            }
+
+        data = response.json()
+
+        basic_info = data.get("basic_info", {})
+
+        nickname = basic_info.get("nickname") or "Unknown Player"
+        api_region = basic_info.get("region") or region.upper()
+        release_version = (
+            basic_info.get("release_version")
+            or data.get("release_version")
+            or "OB55"
+        )
+
+        print("Extracted Nickname:", nickname)
+        print("Extracted Region:", api_region)
+        print("Release Version:", release_version)
+
+        return {
+            "nickname": nickname,
+            "region": api_region,
+            "release_version": release_version
+        }
 
     except Exception as e:
         print("Player info error:", e)
-        return "Unknown Player"
+
+        return {
+            "nickname": "Unknown Player",
+            "region": region.upper(),
+            "release_version": "OB55"
+        }
 
 
-
-import urllib.parse
-from datetime import datetime, timedelta # নিশ্চিত করুন timedelta ইম্পোর্ট করা আছে
-
+# ===== SEND BIO =====
 @app.route('/send_bio', methods=['GET'])
 def send_bio():
     try:
@@ -97,18 +131,32 @@ def send_bio():
                 "message": "Missing token or bio"
             }), 400
 
-        # Decode the bio to handle any encoded spaces
+        # Decode URL encoded bio
         bio = urllib.parse.unquote_plus(bio)
 
-        # ===== GET UID + REGION =====
+        # ===== GET UID + REGION FROM JWT =====
         uid, region = decode_jwt(token)
 
-        # ===== GET REAL NICKNAME =====
-        name = get_player_info(uid)
+        if uid == "Unknown":
+            return jsonify({
+                "status": "error",
+                "message": "Invalid JWT token"
+            }), 400
 
-        # ===== SELECT API =====
         region = region.upper()
-        DATA_API = REGION_APIS.get(region, REGION_APIS["OTHER"])
+
+        # ===== GET OB55 PLAYER INFO =====
+        player_info = get_player_info(uid, region)
+
+        name = player_info.get("nickname", "Unknown Player")
+        player_region = player_info.get("region", region)
+        release_version = player_info.get("release_version", "OB55")
+
+        # ===== SELECT REGION API =====
+        DATA_API = REGION_APIS.get(
+            region,
+            REGION_APIS["OTHER"]
+        )
 
         # ===== PROTOBUF =====
         message = my_pb2.Signature()
@@ -122,6 +170,7 @@ def send_bio():
             message.SerializeToString()
         )
 
+        # ===== HEADERS =====
         headers = HEADERS_TEMPLATE.copy()
         headers["Authorization"] = f"Bearer {token}"
 
@@ -141,32 +190,43 @@ def send_bio():
                 "code": response.status_code
             })
 
-        # ===== KOLKATA TIME (IST) FIX - ADDED ONLY =====
-        # UTC এর সাথে ৫ ঘণ্টা ৩০ মিনিট যোগ করে কলকাতা সময় সেট করা হয়েছে
-        now_ist = datetime.utcnow() + timedelta(hours=5, minutes=30)
-        now = now_ist.strftime("%H:%M:%S %d/%m/%Y")
+        # ===== KOLKATA / IST TIME =====
+        now_ist = datetime.utcnow() + timedelta(
+            hours=5,
+            minutes=30
+        )
 
+        now = now_ist.strftime(
+            "%H:%M:%S %d/%m/%Y"
+        )
+
+        # ===== SUCCESS RESPONSE =====
         return jsonify({
             "status": "success",
-            "time": now,
             "nickname": name,
-            "region": region,
+            "region": player_region,
             "uid": uid,
-            "release_version": "OB53",
             "new_bio": bio,
-            "api_owner": "XEROX_MOD",
             "response_status_code": response.status_code,
-            "response_text": response.text
+            "response_text": response.text,
+            "release_version": release_version,          
+            "Client_Version": "1.132.1",
+            "api_owner": "XEROX_MODS",            
+            "time": now            
         })
 
     except Exception as e:
         traceback.print_exc()
+
         return jsonify({
             "status": "error",
             "message": str(e)
         })
 
-        
-        
+
+# ===== RUN SERVER =====
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    app.run(
+        host="0.0.0.0",
+        port=5000
+    )
